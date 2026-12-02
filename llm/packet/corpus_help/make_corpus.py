@@ -149,6 +149,79 @@ def has_sections(body):
     return any(ln.strip() in SECTION_WORDS for ln in body.split('\n'))
 
 
+
+# ==========================================================================
+# corpus statistics - group 1's day-one measurement, no model required
+# ==========================================================================
+def corpus_stats(text, delimiter='=== ABSTRACT ==='):
+    """Everything you can learn about a corpus without training anything."""
+    import gzip as _gz
+    recs = [r.strip() for r in text.split(delimiter) if r.strip()]
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", text)
+    comp = len(_gz.compress(text.encode('utf-8'), 9))
+    grams = [text[i:i + 12] for i in range(0, max(0, len(text) - 12), 3)]
+    seen, repeated = set(), 0
+    for g in grams:
+        if g in seen:
+            repeated += 1
+        else:
+            seen.add(g)
+    return {
+        'characters': len(text),
+        'records': len(recs),
+        'mean_record': len(text) / max(1, len(recs)),
+        'vocab': len(set(text)),
+        'gzip_bits_per_char': 8 * comp / max(1, len(text)),
+        'with_sections': sum(1 for r in recs if has_sections(r)) / max(1, len(recs)),
+        'type_token_ratio': len(set(w.lower() for w in words)) / max(1, len(words)),
+        'repeated_12grams': repeated / max(1, len(grams)),
+    }
+
+
+def print_stats_table(named):
+    """named: list of (label, stats dict)."""
+    rows = [
+        ('characters',            'characters',         '{:,.0f}'),
+        ('records',               'records',            '{:,.0f}'),
+        ('mean record (chars)',   'mean_record',        '{:,.0f}'),
+        ('vocabulary size',       'vocab',              '{:,.0f}'),
+        ('gzip bits/char',        'gzip_bits_per_char', '{:.3f}'),
+        ('records with sections', 'with_sections',      '{:.1%}'),
+        ('type-token ratio',      'type_token_ratio',   '{:.4f}'),
+        ('repeated 12-grams',     'repeated_12grams',   '{:.1%}'),
+    ]
+    w = max(22, max(len(lbl) for lbl, _, _ in rows) + 1)
+    print('\n%-*s %s' % (w, '', '  '.join('%>14s'.replace('%>', '%') % n[:14]
+                                           for n, _ in named)))
+    print('-' * (w + 16 * len(named)))
+    for lbl, key, fmt in rows:
+        cells = '  '.join(('%14s' % fmt.format(s[key])) for _, s in named)
+        print('%-*s %s' % (w, lbl, cells))
+    if len(named) == 2:
+        a, b = named[0][1], named[1][1]
+        print()
+        print('gzip gap        : %+.3f bits/char  (%s is the more repetitive text)'
+              % (b['gzip_bits_per_char'] - a['gzip_bits_per_char'],
+                 named[0][0] if a['gzip_bits_per_char'] < b['gzip_bits_per_char']
+                 else named[1][0]))
+        print('A model that reaches 1.9 bits/char on the left corpus and 1.9 on')
+        print('the right has NOT done equally well - compare each against its own')
+        print('gzip floor. That gap is your measurement, not the loss.')
+
+
+def strip_sections(text, delimiter):
+    """Remove every section heading line, keeping the prose. The ablation
+    group 1's brief asks for: same content, template removed."""
+    out = []
+    for r in text.split(delimiter):
+        if not r.strip():
+            continue
+        body = [ln for ln in r.split('\n') if ln.strip() not in SECTION_WORDS]
+        body = re.sub(r'\n{3,}', '\n\n', '\n'.join(body)).strip()
+        out.append(delimiter + '\n' + body + '\n\n')
+    return ''.join(out)
+
+
 # ==========================================================================
 # source: Europe PMC
 # ==========================================================================
@@ -460,6 +533,111 @@ def report(text, kept, delimiter, args):
     print('\nself-check      : splits back into %d records OK' % len(back))
 
 
+
+def build_pair(ordered, args):
+    """GROUP 1: two corpora from one pool, split on whether the abstract really
+    has section headings. Same topics, same size, same everything else - which
+    is the only way the comparison means anything."""
+    templated = [r for r in ordered if has_sections(r['body'])]
+    prose = [r for r in ordered if not has_sections(r['body'])]
+    print('\npool: %d records -> %d with section headings, %d without'
+          % (len(ordered), len(templated), len(prose)))
+
+    stem = args.out[:-4] if args.out.endswith('.txt') else args.out
+    sides = []
+    for label, recs in (('templated', templated), ('prose', prose)):
+        if not recs:
+            print('\n  %s arm is EMPTY.' % label)
+            continue
+        text, kept = build_text(recs, args.chars, args.delimiter, args.include_title)
+        sides.append([label, recs, text, kept])
+
+    # Equalise. Two corpora of different sizes are not comparable, and the
+    # smaller arm is always the binding constraint - so repack BOTH to the
+    # length the shorter one actually reached.
+    if len(sides) == 2:
+        target = min(len(sides[0][2]), len(sides[1][2]))
+        if abs(len(sides[0][2]) - len(sides[1][2])) > 0.005 * target:
+            print('\nequalising both arms to %s characters (the %s arm could not '
+                  'go further)' % (format(target, ','),
+                                   min(sides, key=lambda x: len(x[2]))[0]))
+            for side in sides:
+                side[2], side[3] = build_text(side[1], target, args.delimiter,
+                                              args.include_title)
+
+    arms, named = [], []
+    for label, _recs, text, kept in sides:
+        arms.append((label, text, kept, '%s_%s.txt' % (stem, label),
+                     '%s_%s_manifest.csv' % (stem, label)))
+        named.append((label, corpus_stats(text, args.delimiter)))
+
+    lo_c = int(args.chars * (1 - args.tolerance))
+    short = [l for l, t, _, _, _ in arms if len(t) < lo_c]
+
+    for label, text, kept, path, man in arms:
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        with open(man, 'w', encoding='utf-8', newline='') as fh:
+            w = csv.writer(fh)
+            w.writerow(['pmid', 'pmcid', 'doi', 'year', 'journal', 'licence',
+                        'topic', 'chars', 'has_sections', 'title'])
+            for r in kept:
+                w.writerow([r['pmid'], r['pmcid'], r['doi'], r['year'],
+                            r['journal'], r['licence'], r['topic'],
+                            len(r['body']), int(has_sections(r['body'])), r['title']])
+        print('wrote %s (%s chars) and %s'
+              % (path, format(len(text), ','), man))
+
+    if named:
+        print_stats_table(named)
+
+    if len(arms) == 2:
+        a, b = len(arms[0][1]), len(arms[1][1])
+        spread = abs(a - b) / max(1, min(a, b))
+        print('size difference between arms: %s characters (%.2f%%)'
+              % (format(abs(a - b), ','), 100 * spread))
+        if spread > 0.01:
+            print('  Over 1%. Records are packed whole, so this is as close as these')
+            print('  record lengths allow. Note it in the report, or trim the longer')
+            print('  file by hand at a "%s" boundary.' % args.delimiter)
+
+    if len(arms) < 2:
+        got = arms[0][0] if arms else 'neither'
+        print('\nONE ARM ONLY (%s). Structured headings are a clinical-journal'
+              % got)
+        print('convention, so a pure basic-science topic yields no templated arm and')
+        print('a pure trials query yields no prose arm. This is normal, not a bug.')
+        if got == 'templated':
+            print('\nBest fix - make the prose arm out of this same text:')
+            print('    python3 make_corpus.py --strip-sections %s --out %s'
+                  % (arms[0][3], '%s_prose.txt' % stem))
+            print('That deletes the heading lines and keeps every word of the prose,')
+            print('so the two arms differ in the template and in NOTHING ELSE. It is')
+            print('a cleaner experiment than two different literatures, because there')
+            print('is no subject matter confound left to argue about.')
+        elif got == 'prose':
+            print('\nTo get a templated arm, either add a clinical topic')
+            print('(--topic trials="..." --pub-type "Randomized Controlled Trial"),')
+            print('or build it from the trials dataset:')
+            print('    python3 make_corpus.py --source pubmedrct --download \\')
+            print('        --topic any=x --out %s_templated.txt' % stem)
+            print('and declare that the arms then differ in subject as well as genre.')
+    elif short:
+        print('\nBOTH ARMS SHORT of the %s characters the spec asks for.'
+              % format(lo_c, ','))
+        print('Matched arms at a smaller size are still a valid comparison - but')
+        print('say in the report that you ran at %s characters and why. To fix it,'
+              % format(min(len(t) for _, t, _, _, _ in arms), ','))
+        print('widen the topics: raise --per-topic, widen --years, or add another')
+        print('--topic. The binding arm is whichever kind of abstract your topics')
+        print('produce less of - %d templated vs %d prose records in the pool.'
+              % (len(templated), len(prose)))
+    else:
+        print('\nBoth arms at target. Before you train anything, note the gzip')
+        print('bits/char above: that is the floor each model has to beat, and the')
+        print('gap between model and floor - not the loss - is your result.')
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -490,7 +668,52 @@ def main():
     ap.add_argument('--probe', action='store_true',
                     help='fetch one record, show the raw abstractText, exit')
     ap.add_argument('--no-size-gate', action='store_true')
+    ap.add_argument('--pair', action='store_true',
+                    help='GROUP 1: build two corpora from one fetch - a templated '
+                         'arm (abstracts that really have section headings) and a '
+                         'prose arm (those that do not), same topics, same size. '
+                         'Writes <out stem>_templated.txt and _prose.txt.')
+    ap.add_argument('--compare', nargs='+', default=None, metavar='FILE',
+                    help='no fetching: print the statistics table for existing '
+                         'corpus files and exit')
+    ap.add_argument('--strip-sections', default=None, metavar='FILE',
+                    help='no fetching: write --out as FILE with every section '
+                         'heading line removed. The ablation group 1 wants: same '
+                         'content, template deleted.')
     args = ap.parse_args()
+
+    # ---- the two offline modes, before anything needs topics or a network ----
+    if args.compare:
+        named = []
+        for f in args.compare:
+            txt = open(f, encoding='utf-8').read()
+            d = re.findall(r'^=== .+ ===$', txt, re.M)
+            named.append((os.path.basename(f).replace('.txt', ''),
+                          corpus_stats(txt, d[0] if d else args.delimiter)))
+        print_stats_table(named)
+        return
+
+    if args.strip_sections:
+        txt = open(args.strip_sections, encoding='utf-8').read()
+        d = re.findall(r'^=== .+ ===$', txt, re.M)
+        sep = d[0] if d else args.delimiter
+        out = strip_sections(txt, sep)
+        with open(args.out, 'w', encoding='utf-8') as fh:
+            fh.write(out)
+        print('wrote %s' % args.out)
+        print_stats_table([('with sections', corpus_stats(txt, sep)),
+                           ('stripped', corpus_stats(out, sep))])
+        lo_c = int(args.chars * (1 - args.tolerance))
+        if len(out) < lo_c:
+            scaled = int(args.chars * len(txt) / max(1, len(out)))
+            print('\nThe stripped file is %s characters - below the %s the spec'
+                  % (format(len(out), ','), format(lo_c, ',')))
+            print('allows, because the headings you deleted WERE part of the count.')
+            print('Rebuild the templated arm slightly larger and strip that instead:')
+            print('    python3 make_corpus.py ... --chars %d --out big.txt' % scaled)
+            print('    python3 make_corpus.py --strip-sections big.txt --out prose.txt')
+            print('Then trim the templated arm to match, so both arms are equal size.')
+        return
 
     topics = []
     for t in args.topic:
@@ -532,6 +755,11 @@ def main():
                  '--min-record/--max-record, and check --probe output.')
 
     ordered = interleave(pool)
+
+    if args.pair:
+        build_pair(ordered, args)
+        return
+
     text, kept = build_text(ordered, args.chars, args.delimiter, args.include_title)
     report(text, kept, args.delimiter, args)
 

@@ -72,6 +72,57 @@ encouraged, not required.
 `A6_SPEC.md` §4 has the sources and the licensing rules. Both corpora need a
 manifest.
 
+### The builder will make you a pair
+
+`corpus_help/make_corpus.py` has three flags added for this project, and
+`CORPUS_HOWTO.md` §4 is written for your group specifically. It covers the two
+sources it knows — Europe PMC and the PubMed-RCT trial abstracts. The openFDA,
+USPTO and ClinicalTrials.gov pairings above it does **not** collect for you;
+those you write yourself, and that is a perfectly good use of your time.
+
+**Route A — one topic, split by what it actually contains.**
+
+```bash
+python3 make_corpus.py --topic cardiac="cardiac OR myocardial" --pair --out arm.txt
+```
+
+One fetch, then the pool is sorted by *measuring* each abstract for real
+section headings rather than trusting the publication type, and the two groups
+are packed separately into `arm_templated.txt` and `arm_prose.txt`. If one arm
+runs short, both are repacked down to the size the smaller one reached — two
+corpora of different sizes are not comparable, and the tool will not hand you a
+pair that only looks matched. Choose a broad topic: `cardiac`, `diabetes`,
+`stroke`, `sepsis` and `rehabilitation` contain both genres; `CRISPR` and
+`optogenetics` are almost purely basic science and will give you one arm only.
+
+**Route B — delete the template and change nothing else.**
+
+```bash
+python3 make_corpus.py --source pubmedrct --download \
+    --topic any=x --chars 1125000 --out g1_templated.txt
+python3 make_corpus.py --strip-sections g1_templated.txt --out g1_prose.txt
+```
+
+Those two commands have been run; this is the real output:
+
+|  | templated | prose |
+|---|---|---|
+| characters | 1,124,770 | 1,099,508 |
+| records | 627 | 627 |
+| vocabulary | 80 | 80 |
+| **gzip bits/char** | **2.614** | **2.652** |
+| records with sections | 100.0% | 0.0% |
+
+Same 627 abstracts, same vocabulary, every word of prose identical — the arms
+differ in four or five heading lines per record (514 records have four, 113
+have five) and in nothing else. **This is the
+stronger experiment**, because Route A's two arms are still about slightly
+different things and Route B's are not. Route B is also §9's ablation, so doing
+it gets you both.
+
+Whichever route: run `--compare` on your two files and put that table in the
+report before you train anything.
+
 ---
 
 ## 5 · What to hold fixed
@@ -100,7 +151,10 @@ before any training:
 **(a) The gzip ratio.** `gzip -9` the corpus and convert to bits per character:
 `bits_per_char = 8 × compressed_bytes / raw_bytes`. This is a measure of how
 repetitive the text is with no model involved at all. For reference, the
-shipped corpus gzips to **2.623 bits/char**.
+shipped corpus gzips to **2.623 bits/char**. `make_corpus.py --compare A.txt
+B.txt` prints this for both files side by side, along with type-token ratio and
+repeated-12-gram rate, so you can check your own four lines of Python against
+it.
 
 **(b) Validation loss**, converted to bits per character (divide nats by ln 2).
 Put it next to the gzip number. The gap between them is *how much the model
@@ -173,8 +227,12 @@ on FORM. If you see it, check your delimiter handling before you believe it.
   n-grams, measure type-token ratio, or compute the entropy of a simple bigram
   model over words. Inventing a better one and showing it ranks your corpora
   the same way gzip does is a genuine contribution.
-- **An ablation**, if you have time: take your templated corpus, strip the
-  boilerplate, and retrain on what is left. How much of the loss was the form?
+- **An ablation**, and it is now one command: `make_corpus.py
+  --strip-sections templated.txt --out stripped.txt` deletes every heading line
+  and keeps all the prose. Retrain on that. How much of the loss was the form?
+  Measured on the trial corpus, deleting the headings costs gzip 0.038
+  bits/char — that is the floor your model should beat, and beating it by a
+  little versus a lot is the whole finding.
 
 ---
 

@@ -114,17 +114,50 @@ Python regex matched against the abstract text.
 | `--include-title` | emit a `TITLE` section, so an unstructured corpus still has one piece of learnable structure |
 | `--download` | fetch the RCT files for you |
 | `--from-json` | read Europe PMC-shaped records from a local file — how the cleaning is tested without touching the network |
+| `--pair` | **group 1:** one fetch, two corpora — a templated arm and a prose arm, automatically equalised in size. See §4. |
+| `--compare A.txt B.txt` | no fetching: print the statistics table for corpora you already have, including each one's gzip floor |
+| `--strip-sections IN --out OUT` | no fetching: delete every heading line and keep all the prose. The matched control for group 1. |
 | `--chars`, `--tolerance`, `--min-record`, `--max-record` | all the sizes, adjustable |
 
 ---
 
 ## 3 · Building a custom corpus, step by step
 
-### Step 0 — install
+### Step 0 — the environment
+
+**The packet's `pyproject.toml` already works.** You do not need a second
+environment. Checked by resolving it: 78 packages, and `requests` is among
+them — `tiktoken` depends on it, so it arrives whether you asked for it or not.
+
+What each script actually needs:
+
+| script | needs |
+|---|---|
+| `diagnose_corpus.py` | **nothing** — pure standard library |
+| `make_corpus.py --source pubmedrct` | **nothing** — pure standard library |
+| `make_corpus.py --source europepmc` | `requests` |
+| `make_corpus.py --probe` | `requests` |
+
+Verified in a completely empty virtual environment: the first two run fine, the
+second two exit with `pip install requests`.
+
+`requests` is now listed explicitly in `pyproject.toml`, which changes nothing
+about what gets installed — still 78 packages — but means the corpus builder
+no longer depends on somebody else's transitive dependency. If you are using an
+older copy of the file, either add it:
 
 ```bash
-uv pip install requests          # or pip install requests
+uv add requests
 ```
+
+or run the builder with it supplied ad hoc, leaving your environment alone:
+
+```bash
+uv run --with requests python make_corpus.py --probe --topic 'x=CRISPR'
+```
+
+Both work. The second is useful if your `uv.lock` is already committed and you
+would rather not disturb it.
 
 ### Step 1 — probe before you fetch anything
 
@@ -175,7 +208,8 @@ natural sections, drop the headings and say so; that is itself a finding."*
   heading-to-heading visibility table. Take B or C, or redefine your long-range
   structure as something your text does have and say so up front.
 - **Group 1 (data)** — an unstructured corpus is your prose arm. This is a
-  gift, not a problem. Build one of each.
+  gift, not a problem. You need one of each, matched in size; **§4 is written
+  for you** and gives two routes with the commands.
 - **Groups 2, 4, 5, 6** — it barely matters. Group 5 should check the corpus
   actually contains identifier-shaped strings.
 
@@ -240,7 +274,135 @@ uv run python train.py config/train_bme_abstracts.py \
 
 ---
 
-## 4 · Reproducing the shipped corpus
+## 4 · Group 1 — building the matched pair
+
+Group 1's brief asks for **two corpora of the same size from the same subject
+area, one heavily templated and one free prose**, and says the measurement is
+not the loss but *the gap between what a model achieves and what the text was
+always going to cost*. Everything in this section exists to make that pair
+honest.
+
+### Why the pair is the hard part
+
+If the templated corpus is clinical trials and the prose corpus is CRISPR
+papers, the two arms differ in **two** ways at once: the template, and the
+subject matter. Any difference in loss could be either, and no amount of
+careful training separates them afterwards. The experiment is then unfalsifiable
+and the report has nothing to say.
+
+There are two ways out, and the second is better.
+
+### Route A — split one literature by what it actually contains
+
+```bash
+python3 make_corpus.py \
+    --topic cardiac="cardiac OR myocardial OR 'heart failure'" \
+    --pair --out arm.txt
+```
+
+The tool fetches once, then sorts the pool by **measuring** each abstract for
+real section headings — not by trusting the publication type, which lies — and
+packs the two groups separately, printing this (the numbers below are
+placeholders — this route has not been run against the live API, so treat the
+shape as real and the values as yours to discover):
+
+```
+pool: N records -> N1 with section headings, N2 without
+equalising both arms to ... characters (the prose arm could not go further)
+wrote arm_templated.txt and arm_prose.txt
+```
+
+It then prints the comparison table and the size difference between the arms.
+Two corpora of different sizes are not comparable at all, so if one arm runs
+out of records the tool repacks **both** down to the size the smaller one
+reached, and tells you that it did.
+
+Pick a topic broad enough to contain both genres. `cardiac`, `diabetes`,
+`stroke`, `sepsis` and `rehabilitation` all have a clinical-trial literature
+and a mechanistic one. `optogenetics` and `CRISPR` do not — they are almost
+purely basic science, so `--pair` will report **ONE ARM ONLY** and tell you so
+rather than quietly handing you a broken pair.
+
+Route A still carries a residual confound: within one topic, the trials and the
+mechanism papers are not about quite the same thing. Say so in the report.
+
+### Route B — delete the template and change nothing else
+
+```bash
+# the templated arm: 627 trial abstracts, all with OBJECTIVE/METHODS/RESULTS
+python3 make_corpus.py --source pubmedrct --download \
+    --topic any=x --chars 1125000 --out g1_templated.txt
+
+# the prose arm: the same 627 abstracts with the heading lines deleted
+python3 make_corpus.py --strip-sections g1_templated.txt --out g1_prose.txt
+```
+
+Measured output of exactly those two commands:
+
+|  | templated | prose |
+|---|---|---|
+| characters | 1,124,770 | 1,099,508 |
+| records | 627 | 627 |
+| vocabulary | 80 | 80 |
+| **gzip bits/char** | **2.614** | **2.652** |
+| records with sections | 100.0% | 0.0% |
+| type–token ratio | 0.0758 | 0.0771 |
+| repeated 12-grams | 23.6% | 22.2% |
+
+Both arms are inside the 1,115,000 ± 2% window, both hold the same 627
+abstracts, and **every word of prose is identical**. The only difference is the
+four or five heading lines per record — 514 of the 627 have four, 113 have
+five. There is no subject-matter confound left to
+argue about, which makes this the cleaner experiment of the two — and it is the
+ablation your own brief suggests.
+
+Why `--chars 1125000` and not `1115000`: stripping the headings removes about
+2.2% of the characters, because the headings were part of the count. Build the
+templated arm slightly over target so the stripped arm still lands inside the
+window. If you forget, `--strip-sections` notices and prints the number to use.
+
+### What you have measured before training anything
+
+**0.038 bits/char.** That is what the template is worth to `gzip`, which has no
+idea what a clinical trial is and only knows that `RESULTS` has appeared 626
+times before. It is a floor, and a weak one.
+
+That number is the spine of the report. A character model that learns nothing
+but the template should beat gzip by roughly that much and no more. A model
+that beats it by a lot has learned something about the prose as well. Write the
+prediction down **before** you train, then check it:
+
+```bash
+python3 make_corpus.py --compare g1_templated.txt g1_prose.txt
+```
+
+### The comparison that would be wrong
+
+Both arms train to some validation loss in nats; `loss / ln 2` is bits per
+character. The temptation is to report:
+
+> templated 1.78 bits/char, prose 1.85 bits/char — the template helps
+
+That claim is not supported, because the two corpora have different floors. The
+defensible version subtracts each corpus's own floor:
+
+| arm | gzip floor | model | **model − floor** |
+|---|---|---|---|
+| templated | 2.614 | *your number* | *this* |
+| prose | 2.652 | *your number* | *this* |
+
+If the two right-hand numbers come out the same, your model learned the same
+amount from both corpora and the template bought it nothing it could not get
+from the prose — which is a real result, and a more interesting one than
+confirming that templated text is easier.
+
+### Hand in
+
+Both corpora, both manifests, the comparison table above for **your** corpora,
+your written-down prediction with its date, and the floor-subtracted table.
+Four numbers, and the argument for why they are the right four.
+
+## 5 · Reproducing the shipped corpus
 
 For reference, or if you want a clinical corpus on different topics:
 
@@ -260,7 +422,7 @@ you have a structured corpus on any clinical subject.
 
 ---
 
-## 5 · When it goes wrong
+## 6 · When it goes wrong
 
 **`FAILED: 847,221 characters, need 1,092,700-1,137,300`** — not enough
 qualifying material. Raise `--per-topic`, widen `--years`, add a `--topic`, or
@@ -285,7 +447,7 @@ a few minutes per topic. Use `--cache` so you pay it once.
 
 ---
 
-## 6 · What to hand in
+## 7 · What to hand in
 
 The corpus itself is 1.1 MB and does not go in your submission. Ship:
 
